@@ -51,33 +51,133 @@ def run_regime_gate(spy: pd.Series, sectors: pd.DataFrame | None, cash_ret: pd.S
     df = pd.DataFrame({"spy": spy_ret, "cash": cash, "w": w, "regime": regime.map(lambda r: r.value)}).dropna(subset=["w", "spy"])
     turnover = df["w"].diff().abs().fillna(df["w"].abs())
     df["strat"] = df["w"] * df["spy"] + (1 - df["w"]) * df["cash"] - turnover * cost_bps / 1e4
-    c = df["w"].mean()
-    df["const"] = c * df["spy"] + (1 - c) * df["cash"]
-    df.attrs["avg_exposure"] = float(c)
+    c = float(df["w"].mean())
+
+    # Constant exposure requires an initial deployment but no
+    # subsequent rebalancing under this simplified control.
+    const_turnover = pd.Series(0.0, index=df.index)
+
+    if len(const_turnover):
+        const_turnover.iloc[0] = abs(c)
+
+    df["const"] = (
+        c * df["spy"]
+        + (1 - c) * df["cash"]
+        - const_turnover * cost_bps / 1e4
+    )
+
+    df.attrs["avg_exposure"] = c
     return df
 
 
 def perf(r: pd.Series, cash: pd.Series) -> dict:
-    eq = (1 + r).cumprod()
+    r = pd.Series(r).dropna()
+    cash = pd.Series(cash).reindex(r.index).fillna(0.0)
+
+    if r.empty:
+        raise ValueError("Cannot calculate performance on empty returns.")
+
+    if (r <= -1).any():
+        raise ValueError("Returns cannot be -100% or lower.")
+
     years = len(r) / 252
-    cagr = eq.iloc[-1] ** (1 / years) - 1
-    ex = r - cash
-    mdd = float((eq / eq.cummax() - 1).min())
-    return {"cagr": float(cagr), "vol": float(r.std() * np.sqrt(252)),
-            "sharpe": float(ex.mean() / ex.std() * np.sqrt(252)), "max_drawdown": mdd,
-            "calmar": float(cagr / abs(mdd)) if mdd < 0 else None}
+
+    wealth = (1 + r).cumprod()
+    cagr = float(wealth.iloc[-1] ** (1 / years) - 1)
+
+    # Include initial capital in the equity curve.
+    equity = pd.concat([
+        pd.Series([1.0]),
+        wealth.reset_index(drop=True),
+    ], ignore_index=True)
+
+    running_peak = equity.cummax()
+    drawdown = equity / running_peak - 1
+    mdd = float(drawdown.min())
+
+    excess = r - cash
+    excess_std = float(excess.std(ddof=1))
+
+    volatility = float(r.std(ddof=1) * np.sqrt(252))
+
+    sharpe = (
+        float(excess.mean() / excess_std * np.sqrt(252))
+        if excess_std > 0 else float("nan")
+    )
+
+    return {
+        "cagr": cagr,
+        "vol": volatility,
+        "sharpe": sharpe,
+        "max_drawdown": mdd,
+        "calmar": float(cagr / abs(mdd)) if mdd < 0 else None,
+    }
 
 
-def block_bootstrap_sharpe_diff(a: np.ndarray, b: np.ndarray, n: int = 1000, block: int = 20, seed: int = 0):
-    """Sharpe(a) - Sharpe(b) with a 95% interval from a moving-block bootstrap (keeps autocorrelation)."""
+def block_bootstrap_sharpe_diff(
+    a: np.ndarray,
+    b: np.ndarray,
+    n: int = 5000,
+    block: int = 20,
+    seed: int = 0,
+):
+    """Sharpe(a) - Sharpe(b), using a paired moving-block bootstrap."""
+
+    a = np.asarray(a, dtype=float)
+    b = np.asarray(b, dtype=float)
+
+    if a.ndim != 1 or b.ndim != 1 or len(a) != len(b):
+        raise ValueError("Input return arrays must be 1D and equal length.")
+
+    valid = np.isfinite(a) & np.isfinite(b)
+    a, b = a[valid], b[valid]
+
     T = len(a)
+
+    if T < 2:
+        raise ValueError("At least two paired observations are required.")
+
+    if block < 1 or block > T:
+        raise ValueError("Block length must be between 1 and sample length.")
+
+    if n < 100:
+        raise ValueError("Use at least 100 bootstrap samples.")
+
+    def sharpe(x):
+        std = x.std(axis=-1, ddof=1)
+        return np.divide(
+            x.mean(axis=-1) * np.sqrt(252),
+            std,
+            out=np.full_like(std, np.nan, dtype=float),
+            where=std > 0,
+        )
+
+    point = float(sharpe(a) - sharpe(b))
+
     rng = np.random.default_rng(seed)
     nb = int(np.ceil(T / block))
-    starts = rng.integers(0, T - block + 1, size=(n, nb))
-    idx = (starts[:, :, None] + np.arange(block)[None, None, :]).reshape(n, -1)[:, :T]
-    sh = lambda r: r.mean(axis=-1) / r.std(axis=-1, ddof=1) * np.sqrt(252)
-    d = sh(a[idx]) - sh(b[idx])
-    return float(sh(a) - sh(b)), [float(x) for x in np.percentile(d, [2.5, 97.5])]
+
+    starts = rng.integers(
+        0,
+        T - block + 1,
+        size=(n, nb),
+    )
+
+    indices = (
+        starts[:, :, None]
+        + np.arange(block)[None, None, :]
+    ).reshape(n, -1)[:, :T]
+
+    # Same sampled dates for both strategies preserves pairing.
+    differences = sharpe(a[indices]) - sharpe(b[indices])
+    differences = differences[np.isfinite(differences)]
+
+    if len(differences) < n * 0.9:
+        raise ValueError("Too many invalid bootstrap samples.")
+
+    interval = np.percentile(differences, [2.5, 97.5])
+
+    return point, [float(interval[0]), float(interval[1])]
 
 
 def episode_table(df: pd.DataFrame) -> list[dict]:
@@ -89,7 +189,16 @@ def episode_table(df: pd.DataFrame) -> list[dict]:
         row = {"episode": name}
         for col in ("spy", "strat", "const"):
             eq = (1 + seg[col]).cumprod()
-            row[col] = {"return": float(eq.iloc[-1] - 1), "max_dd": float((eq / eq.cummax() - 1).min())}
+
+            equity = pd.concat([
+                pd.Series([1.0]),
+                eq.reset_index(drop=True),
+            ], ignore_index=True)
+
+            row[col] = {
+                "return": float(eq.iloc[-1] - 1),
+                "max_dd": float((equity / equity.cummax() - 1).min()),
+            }
         rows.append(row)
     return rows
 

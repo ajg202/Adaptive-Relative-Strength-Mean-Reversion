@@ -8,6 +8,7 @@ Requires-Dist: numpy
 Requires-Dist: scikit-learn
 Requires-Dist: xgboost
 Requires-Dist: joblib
+Requires-Dist: scipy>=1.12
 Provides-Extra: live
 Requires-Dist: yfinance; extra == "live"
 Requires-Dist: alpaca-py; extra == "live"

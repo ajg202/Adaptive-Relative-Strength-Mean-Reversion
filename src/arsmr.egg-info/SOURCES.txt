@@ -12,6 +12,9 @@ src/arsmr.egg-info/SOURCES.txt
 src/arsmr.egg-info/dependency_links.txt
 src/arsmr.egg-info/requires.txt
 src/arsmr.egg-info/top_level.txt
+src/arsmr/backtest/__init__.py
+src/arsmr/backtest/drawdowns.py
+src/arsmr/backtest/regime_gate.py
 src/arsmr/data/__init__.py
 src/arsmr/data/market_data.py
 src/arsmr/data/synthetic.py
@@ -26,6 +29,7 @@ src/arsmr/ml/cv.py
 src/arsmr/ml/engine.py
 src/arsmr/ml/evaluation.py
 src/arsmr/ml/labels.py
+src/arsmr/ml/ledger.py
 src/arsmr/ml/training.py
 src/arsmr/monitoring/__init__.py
 src/arsmr/monitoring/monitor.py
@@ -44,3 +48,4 @@ src/arsmr/strategy/momentum.py
 src/arsmr/strategy/selector.py
 src/arsmr/strategy/signals.py
 tests/test_core.py
+tests/test_ledger.py
