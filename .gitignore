@@ -1,0 +1,5 @@
+*.sqlite
+models/
+KILL
+__pycache__/
+.env

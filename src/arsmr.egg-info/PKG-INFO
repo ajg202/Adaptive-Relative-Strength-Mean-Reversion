@@ -1,0 +1,20 @@
+Metadata-Version: 2.4
+Name: arsmr
+Version: 0.1.0
+Summary: Adaptive Relative Strength & Mean Reversion swing trader (experimental, paper-trading only)
+Requires-Python: >=3.11
+Requires-Dist: pandas>=2.2
+Requires-Dist: numpy
+Requires-Dist: scikit-learn
+Requires-Dist: xgboost
+Requires-Dist: joblib
+Provides-Extra: live
+Requires-Dist: yfinance; extra == "live"
+Requires-Dist: alpaca-py; extra == "live"
+Requires-Dist: apscheduler; extra == "live"
+Provides-Extra: dev
+Requires-Dist: pytest; extra == "dev"
+Provides-Extra: research
+Requires-Dist: gymnasium; extra == "research"
+Requires-Dist: stable-baselines3; extra == "research"
+Requires-Dist: hmmlearn; extra == "research"
