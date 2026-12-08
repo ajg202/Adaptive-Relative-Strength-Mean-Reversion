@@ -29,7 +29,8 @@ def apply_membership(df: pd.DataFrame, membership: dict | None) -> pd.DataFrame:
 def train_model(provider: MarketDataProvider, symbols: list[str], s: Settings, end: date,
                 years: float = 6.0, engine_kwargs: dict | None = None,
                 evaluate: bool = True, membership: dict | None = None,
-                max_train_days: int | None = None) -> tuple[MLEngine, dict]:
+                max_train_days: int | None = None,
+                earnings: pd.DataFrame | None = None) -> tuple[MLEngine, dict]:
     bm = s.universe.benchmark
     bars = provider.get_daily_bars(symbols + [bm], end - timedelta(days=int(365 * years)), end)
     rep = validate_bars(bars, bars["date"].max(), bm, s.validation)
@@ -37,7 +38,24 @@ def train_model(provider: MarketDataProvider, symbols: list[str], s: Settings, e
         raise RuntimeError(f"Refusing to train on bad data: {rep.summary()}")
     bars = bars[~bars["symbol"].isin(rep.excluded)]
     panels = Panels.from_bars(bars)
-    X = build_features(panels, bm, s.momentum)
+    for symbol, date_str in [
+        ("KHC", "2015-07-06"),
+        ("FTV", "2016-07-01"),
+        ("FTV", "2016-07-05"),
+        ("HWM", "2016-10-31"),
+        ("VLTO", "2023-10-03"),
+    ]:
+        dt = pd.Timestamp(date_str)
+
+        print(f"\n{symbol} on {dt.date()}")
+
+        if symbol in panels.close.columns:
+            print(panels.close.loc[
+                panels.close.index == dt, symbol
+            ])
+        else:
+            print("Symbol not found in price panel")
+    X = build_features(panels, bm, s.momentum, earnings=earnings)
     y = make_labels(panels, bm, s.ml.horizon, s.ml.round_trip_cost_bps)
     n_before = len(X)
     X, y = apply_membership(X, membership), apply_membership(y, membership)

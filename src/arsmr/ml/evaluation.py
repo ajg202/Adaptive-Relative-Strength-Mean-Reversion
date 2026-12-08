@@ -20,7 +20,7 @@ import pandas as pd
 from sklearn.metrics import roc_auc_score
 
 from arsmr.config import MLConfig, Settings
-from arsmr.features.engineering import FEATURE_COLS
+from arsmr.features.engineering import FEATURE_COLS_WITH_EARNINGS, EARNINGS_FEATURE_COLS
 from arsmr.ml.cv import walk_forward_splits
 from arsmr.ml.engine import MLEngine
 
@@ -135,13 +135,95 @@ def walk_forward_evaluate(X: pd.DataFrame, labels: pd.DataFrame, cfg: MLConfig,
                           engine_kwargs: dict | None = None, top_k: int = 10,
                           settings: Settings | None = None, max_train_days: int | None = None
                           ) -> tuple[pd.DataFrame, dict]:
+
     engine_kwargs = engine_kwargs or {}
     settings = settings or Settings()
-    cols = FEATURE_COLS + [c for c in RULE_EXTRA if c not in FEATURE_COLS]
-    data = X[cols].join(labels).dropna()
+
+    feature_cols = engine_kwargs.get("feature_cols") or FEATURE_COLS_WITH_EARNINGS
+
+    # Preserve the complete dataset initially.
+    cols = feature_cols + [c for c in RULE_EXTRA if c not in feature_cols]
+    data = X[cols].join(labels).dropna(subset=["y_clf", "y_reg"])
+
+    # Remove infinite values from required model features.
+    data[feature_cols] = data[feature_cols].replace(
+        [np.inf, -np.inf], np.nan
+    )
+
+
+    # Separate technical features from earnings features.
+    technical_cols = [
+        c for c in feature_cols
+        if c not in EARNINGS_FEATURE_COLS
+    ]
+
+    earnings_cols = [
+        c for c in feature_cols
+        if c in EARNINGS_FEATURE_COLS
+    ]
+
+    # Technical features must be available.
+    data[technical_cols] = data[technical_cols].replace(
+        [np.inf, -np.inf], np.nan
+    )
+
+    valid_features = data[technical_cols].notna().all(axis=1)
+
+    # Earnings information may be unavailable.
+    # Use neutral values for missing observations, with availability
+    # indicators retained to distinguish missing from actual zero.
+    for col in earnings_cols:
+        data[col] = data[col].replace([np.inf, -np.inf], np.nan).fillna(0)
+
+    data = data.loc[valid_features].copy()
+
+    print("\n--- Feature Eligibility ---")
+    print("Rows retained:", len(data))
+    print("Rows excluded:", int((~valid_features).sum()))
+    print("Unique dates:", data.index.get_level_values("date").nunique())
+    print("Unique symbols:", data.index.get_level_values("symbol").nunique())
+
+
+    # Keep only observations with valid model features.
+    print("\n--- Missing Feature Analysis ---")
+
+    missing = (
+        data[feature_cols]
+        .isna()
+        .mean()
+        .sort_values(ascending=False)
+    )
+
+    print("Feature missing percentages:")
+    print((missing * 100).round(2).to_string())
+
+    print("\nFeatures with 100% missing values:")
+    print(missing[missing == 1.0].index.tolist())
+    valid_features = data[feature_cols].notna().all(axis=1)
+    data = data.loc[valid_features]
+
+    # Report how much data was excluded.
+    print("\n--- Walk-Forward Data Diagnostics ---")
+    print("Rows before feature filtering:", len(valid_features))
+    print("Rows after feature filtering:", len(data))
+    print("Rows excluded:", int((~valid_features).sum()))
+    print("Unique dates remaining:",
+        data.index.get_level_values("date").nunique())
+    print("Unique symbols remaining:",
+        data.index.get_level_values("symbol").nunique())
+
     dates = data.index.get_level_values("date")
+
     gap = cfg.horizon + 2
     oos, last_eng = [], None
+    unique_dates = pd.Index(dates.unique()).sort_values()
+
+    print("\n--- Fold Configuration ---")
+    print("Unique dates:", len(unique_dates))
+    print("Minimum training days:", cfg.min_train_days)
+    print("Test days:", cfg.test_days)
+    print("Gap:", gap)
+    print("Maximum training days:", max_train_days)
     for tr_d, te_d in walk_forward_splits(dates.unique(), cfg.min_train_days, cfg.test_days, gap,
                                            max_train=max_train_days):
         tr, te = data[dates.isin(tr_d)], data[dates.isin(te_d)]
@@ -158,6 +240,26 @@ def walk_forward_evaluate(X: pd.DataFrame, labels: pd.DataFrame, cfg: MLConfig,
     dec_n = {n: _buckets(res, c, step, frac=0.10, label="y_neutral") for n, c in SCORES.items()}
     ics = {n: _ic_series(res, c) for n, c in SCORES.items()}
     ics_n = {n: _ic_series(res, c, "y_neutral") for n, c in SCORES.items()}
+
+    print("\n--- AUC Diagnostics ---")
+    print("Total evaluation rows:", len(res))
+    print("Missing labels:", res["y_clf"].isna().sum())
+    print("Missing predictions:", res["p_outperform"].isna().sum())
+    print(
+        "Infinite predictions:",
+        np.isinf(res["p_outperform"].dropna()).sum()
+    )
+
+    print("\nPrediction distribution:")
+    print(res["p_outperform"].describe())
+
+    print("\nRows with invalid predictions:")
+    print(
+        res.loc[
+            ~np.isfinite(res["p_outperform"]),
+            ["y_clf", "p_outperform"]
+        ].head(10)
+    )
 
     diag = {
         "ic": {n: _ic_summ(s, step) for n, s in ics.items()},
@@ -181,11 +283,31 @@ def walk_forward_evaluate(X: pd.DataFrame, labels: pd.DataFrame, cfg: MLConfig,
         "top_features_last_fold": _top_features(last_eng),
         "strategy_rules_as_configured": _rule_tests(res, step, settings),
     }
+
+    valid_auc = (
+        res["y_clf"].notna()
+        & res["p_outperform"].notna()
+        & np.isfinite(res["p_outperform"])
+    )
+
+    auc_data = res.loc[valid_auc]
+
+    auc = (
+        float(roc_auc_score(
+            auc_data["y_clf"],
+            auc_data["p_outperform"]
+        ))
+        if auc_data["y_clf"].nunique() == 2
+        else float("nan")
+    )
+
     metrics = {
         "oos_rows": len(res),
         "oos_first_date": str(res.index.get_level_values("date").min().date()),
         "oos_last_date": str(res.index.get_level_values("date").max().date()),
-        "auc": float(roc_auc_score(res["y_clf"], res["p_outperform"])),
+        "auc": auc,
+        "prediction_coverage": float(valid_auc.mean()),
+        "missing_predictions": int((~valid_auc).sum()),
         "ic_model": diag["ic"]["model"]["mean_ic"], "ic_momentum_baseline": diag["ic"]["momentum"]["mean_ic"],
         "topk_model": diag["top10"]["model"], "topk_momentum_baseline": diag["top10"]["momentum"],
         "universe_mean_excess": float(res["y_reg"].mean()),
